@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Reflection;
 using NUnit.Framework;
 
@@ -269,6 +270,122 @@ namespace CsvReader.Tests
                 Assert.AreEqual(7, result[1].level);
                 Assert.AreEqual(0.25f, result[1].rate, 0.0001f);
             });
+        }
+    }
+
+    /// <summary>
+    /// Verifies the collect-all error model: bad DATA cells are gathered across the whole file
+    /// and surfaced together as a single <see cref="CsvReaderException"/>, with 1-based file rows
+    /// and column names, instead of aborting on the first bad value.
+    /// </summary>
+    [TestFixture]
+    public class ReaderErrorCollectionTests
+    {
+        public enum Kind
+        {
+            Alpha,
+            Beta
+        }
+
+        public class TypedRow
+        {
+            public string name;
+            public Kind kind;
+            public int hp;
+        }
+
+        // Header = file line 1. Bad enum on line 3, bad int on line 4.
+        private const string Csv =
+            "name,kind,hp\r\n" +
+            "a,Alpha,10\r\n" +
+            "b,Nope,20\r\n" +
+            "c,Beta,xx\r\n";
+
+        [Test]
+        public void Collects_All_Data_Errors_Into_One_Exception()
+        {
+            var ex = Assert.Throws<CsvReaderException>(
+                () => Reader.Deserialize(typeof(TypedRow), Csv, "name", isArray: true));
+
+            Assert.AreEqual(2, ex.CellErrors.Count, "both bad cells should be reported, not just the first");
+
+            Assert.IsTrue(ex.CellErrors.Any(e => e.Row == 3 && e.Column == "kind" && e.Value == "Nope"),
+                "expected invalid-enum error at row 3, col kind");
+            Assert.IsTrue(ex.CellErrors.Any(e => e.Row == 4 && e.Column == "hp" && e.Value == "xx"),
+                "expected invalid-int error at row 4, col hp");
+        }
+
+        [Test]
+        public void Valid_Csv_Does_Not_Throw()
+        {
+            var good = "name,kind,hp\r\na,Alpha,10\r\nb,Beta,20\r\n";
+            Assert.DoesNotThrow(() => Reader.Deserialize(typeof(TypedRow), good, "name", isArray: true));
+        }
+    }
+
+    /// <summary>
+    /// Exercises native Dictionary deserialization (<see cref="Reader.DeserializeToDictionary"/>):
+    /// building a keyed lookup from the [CsvKey] field, and the structural/data guards around it.
+    /// </summary>
+    [TestFixture]
+    public class ReaderDictionaryTests
+    {
+        public class KeyedRow
+        {
+            [CsvKey] public int id;
+            public string name;
+            public int hp;
+        }
+
+        public class NoKeyRow
+        {
+            public int id;
+            public string name;
+        }
+
+        private const string Csv =
+            "id,name,hp\r\n" +
+            "1,goblin,100\r\n" +
+            "2,orc,250\r\n";
+
+        [Test]
+        public void Builds_Dictionary_Keyed_By_CsvKey_Field()
+        {
+            var dict = (Dictionary<int, KeyedRow>)Reader.DeserializeToDictionary(
+                typeof(int), typeof(KeyedRow), Csv);
+
+            Assert.AreEqual(2, dict.Count);
+            Assert.AreEqual("goblin", dict[1].name);
+            Assert.AreEqual(100, dict[1].hp);
+            Assert.AreEqual("orc", dict[2].name);
+            Assert.AreEqual(250, dict[2].hp);
+        }
+
+        [Test]
+        public void Duplicate_Key_Is_Reported_As_Data_Error()
+        {
+            var dup = "id,name,hp\r\n1,goblin,100\r\n1,orc,250\r\n";
+
+            var ex = Assert.Throws<CsvReaderException>(
+                () => Reader.DeserializeToDictionary(typeof(int), typeof(KeyedRow), dup));
+
+            Assert.AreEqual(1, ex.CellErrors.Count);
+            Assert.AreEqual("id", ex.CellErrors[0].Column);
+        }
+
+        [Test]
+        public void Missing_CsvKey_Fails_Fast()
+        {
+            Assert.Throws<InvalidOperationException>(
+                () => Reader.DeserializeToDictionary(typeof(int), typeof(NoKeyRow), Csv));
+        }
+
+        [Test]
+        public void Key_Type_Mismatch_Fails_Fast()
+        {
+            // [CsvKey] is int, but caller asked for a string-keyed dictionary.
+            Assert.Throws<InvalidOperationException>(
+                () => Reader.DeserializeToDictionary(typeof(string), typeof(KeyedRow), Csv));
         }
     }
 }
