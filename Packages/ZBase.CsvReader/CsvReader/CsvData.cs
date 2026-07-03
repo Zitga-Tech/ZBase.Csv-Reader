@@ -51,7 +51,9 @@ namespace CsvReader
                 {
                     foreach (Assembly assembly in CsvConfig.Instance.ScriptAssemblies)
                     {
-                        IEnumerable<string> nameList = assembly.GetTypes().Select(x => x.FullName);
+                        IEnumerable<string> nameList = assembly.GetTypes()
+                            .Where(x => typeof(UnityEngine.ScriptableObject).IsAssignableFrom(x) && !x.IsAbstract)
+                            .Select(x => x.FullName);
                         if (CsvConfig.Instance.enabledFilter.enabled &&
                             CsvConfig.Instance.enabledFilter.namespaceList.Length > 0)
                         {
@@ -181,6 +183,21 @@ namespace CsvReader
                 {
                     yield return t;
                 }
+            }
+
+            [PropertyOrder(200)]
+            [Button("Export CSV Template")]
+            private void ExportCsvTemplate()
+            {
+                if (string.IsNullOrEmpty(this.className))
+                {
+                    Debug.LogError("Chưa chọn Class Name để xuất CSV template.");
+                    return;
+                }
+
+                var header = CsvTemplateExporter.BuildHeaderForConfig(this.className, this.fieldSetValue);
+                GUIUtility.systemCopyBuffer = header;
+                Debug.Log($"CSV template header (đã copy vào clipboard):\n<color=green>{header}</color>");
             }
 
             private bool FieldCantEmpty(string? text)
