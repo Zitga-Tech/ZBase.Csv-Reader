@@ -1,7 +1,8 @@
-﻿#if UNITY_EDITOR
+#if UNITY_EDITOR
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Globalization;
 using System.Reflection;
 using System.Text;
 using UnityEngine;
@@ -31,11 +32,22 @@ namespace CsvReader
 
         private static Dictionary<string, int> CreateTable(List<string[]> rows)
         {
+            if (rows == null || rows.Count == 0)
+            {
+                throw new InvalidOperationException(
+                    "CSV rỗng: không tìm thấy dòng header/dữ liệu để deserialize."
+                );
+            }
+
             Dictionary<string, int> table = new Dictionary<string, int>();
 
             for (int i = 0; i < rows[0].Length; i++)
             {
                 string id = rows[0][i];
+                if (string.IsNullOrWhiteSpace(id))
+                {
+                    continue;
+                }
                 if (CsvReaderUtils.IsValidKeyFormat(id))
                 {
                     var camelId = CsvReaderUtils.ConvertSnakeCaseToCamelCase(id);
@@ -127,7 +139,11 @@ namespace CsvReader
                     }
                     else
                     {
-                        Debug.LogError($"Key `{csvColumnName}` does not exist at index={index}, parentIndex={parentIndex}.");
+                        throw new KeyNotFoundException(
+                            $"CSV thiếu cột `{csvColumnName}` cho field `{field.Name}` của `{type.Name}` " +
+                            $"(index={index}, parentIndex={parentIndex}). " +
+                            $"Hãy thêm cột vào CSV, hoặc đánh dấu field bằng [CsvColumnIgnore]."
+                        );
                     }
                 }
                 else
@@ -223,16 +239,9 @@ namespace CsvReader
 
                 for (int i = 0; i < element.Length; i++)
                 {
-                    if (elementType == typeof(string))
-                        arrayValue.SetValue(element[i], i);
-                    else if (elementType.IsEnum)
-                    {
-                        arrayValue.SetValue(Enum.Parse(elementType, element[i]), i);
-                    }
-                    else
-                    {
-                        arrayValue.SetValue(Convert.ChangeType(element[i], elementType), i);
-                    }
+                    // Route every element through GetPrimitiveValue so string/enum/bool/numeric
+                    // and empty values are handled consistently with scalar fields.
+                    arrayValue.SetValue(GetPrimitiveValue(elementType, element[i]), i);
                 }
 
                 field.SetValue(variable, converter.Convert(arrayValue));
@@ -246,21 +255,71 @@ namespace CsvReader
 
         private static object GetPrimitiveValue(Type type, string value)
         {
+            if (string.IsNullOrEmpty(value))
+            {
+                if (type == typeof(string))
+                    return string.Empty;
+                if (type.IsEnum)
+                    return CsvReaderUtils.GetDefaultValue(type);
+                if (type == typeof(bool))
+                    return false;
+                if (type.IsNumeric())
+                    return Convert.ChangeType(0, type, CultureInfo.InvariantCulture);
+                return Activator.CreateInstance(type);
+            }
+
             if (type.IsEnum)
-                return Enum.Parse(type, value);
-            
+            {
+                // Keep case-sensitive behaviour; wrap to give an actionable error with context.
+                try
+                {
+                    return Enum.Parse(type, value);
+                }
+                catch (Exception)
+                {
+                    throw new FormatException(
+                        $"Giá trị enum không hợp lệ: `{value}` cho kiểu `{type.Name}`. " +
+                        $"Các giá trị hợp lệ: {string.Join(", ", Enum.GetNames(type))}."
+                    );
+                }
+            }
+
+            if (type == typeof(bool))
+                return ParseBool(value);
+
             if (value.IndexOf('.') != -1 &&
                      (type == typeof(int) || type == typeof(long) ||
                       type == typeof(short)))
             {
-                float f = (float) Convert.ChangeType(value, typeof(float));
-                return Convert.ChangeType(f, type);
+                float f = (float) Convert.ChangeType(value, typeof(float), CultureInfo.InvariantCulture);
+                return Convert.ChangeType(f, type, CultureInfo.InvariantCulture);
             }
-            
+
             if (type == typeof(string))
                 return value;
-            
-            return Convert.ChangeType(value, type);
+
+            return Convert.ChangeType(value, type, CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>
+        /// Parse a boolean cell. Accepts <c>1</c>/<c>0</c> in addition to
+        /// <c>true</c>/<c>false</c> (case-insensitive, trimmed) since spreadsheets
+        /// commonly use numeric booleans.
+        /// </summary>
+        private static bool ParseBool(string value)
+        {
+            var v = value.Trim();
+
+            if (v == "1")
+                return true;
+            if (v == "0")
+                return false;
+            if (bool.TryParse(v, out var b))
+                return b;
+
+            throw new FormatException(
+                $"Giá trị bool không hợp lệ: `{value}`. Chấp nhận: 1/0/true/false."
+            );
         }
 
         private static List<string[]> ParseCsv(string text, char separator = ',')
@@ -302,7 +361,7 @@ namespace CsvReader
                 }
                 else if (text[i] == '\r' || text[i] == '\n')
                 {
-                    if (token.Length > 0)
+                    if (token.Length > 0 || (i > 0 && text[i - 1] == separator))
                     {
                         line.Add(token.ToString());
                         token = new StringBuilder();
@@ -329,7 +388,7 @@ namespace CsvReader
                 }
             }
 
-            if (token.Length > 0)
+            if (token.Length > 0 || (text.Length > 0 && text[text.Length - 1] == separator))
             {
                 line.Add(token.ToString());
             }
@@ -343,11 +402,15 @@ namespace CsvReader
         }
 
         /// <summary>
-        ///
+        /// Returns the left-most column index that belongs to <paramref name="type"/> — i.e.
+        /// the smallest column index among that type's mapped fields. Used as the "anchor"
+        /// column when detecting where a nested object/array starts. Returns
+        /// <see cref="int.MaxValue"/> when none of the type's fields are present in the table.
         /// </summary>
-        /// <param name="type"></param>
-        /// <param name="table"></param>
-        /// <returns></returns>
+        /// <param name="type">The element type whose columns are being located.</param>
+        /// <param name="table">Header name → column index map.</param>
+        /// <param name="format">Optional column-name format inherited from the parent field.</param>
+        /// <returns>The minimum column index of the type's fields.</returns>
         private static int GetObjectIndex(Type type, Dictionary<string, int> table, string format = "{0}")
         {
             int minIndex = int.MaxValue;
@@ -370,13 +433,18 @@ namespace CsvReader
         }
 
         /// <summary>
-        ///
+        /// Counts how many elements a (possibly nested) array spans starting at
+        /// <paramref name="rowIndex"/>, and returns the row index where each element begins.
+        /// An element boundary is detected via the anchor column <paramref name="objectIndex"/>
+        /// being non-empty while the parent column <paramref name="parentIndex"/> is empty
+        /// (a continuation row of the same parent), stopping when the parent column starts a
+        /// new record.
         /// </summary>
-        /// <param name="rowIndex"></param>
-        /// <param name="objectIndex"></param>
-        /// <param name="parentIndex"></param>
-        /// <param name="rows"></param>
-        /// <returns></returns>
+        /// <param name="rowIndex">Row to start scanning from.</param>
+        /// <param name="objectIndex">Anchor column of the element type.</param>
+        /// <param name="parentIndex">Anchor column of the parent record.</param>
+        /// <param name="rows">All parsed CSV rows.</param>
+        /// <returns>(element count, list of start-row indices).</returns>
         private static (int, List<int>) CountNumberElement(int rowIndex, int objectIndex, int parentIndex,
             List<string[]> rows)
         {

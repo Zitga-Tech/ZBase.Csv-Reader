@@ -6,6 +6,7 @@ using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Reflection;
+using System.Text;
 using Sirenix.Utilities;
 
 namespace CsvReader
@@ -53,16 +54,27 @@ namespace CsvReader
         }
 
         /// <summary>
-        ///
+        /// Resolve a type by its fully-qualified name, first via <see cref="Type.GetType(string)"/>
+        /// and then across the assemblies configured in <see cref="CsvConfig.ScriptAssemblies"/>.
+        /// Throws if no assemblies are configured or the type cannot be found.
         /// </summary>
-        /// <param name="strFullyQualifiedName"></param>
-        /// <returns></returns>
+        /// <param name="strFullyQualifiedName">Fully-qualified type name (namespace + type).</param>
+        /// <returns>The resolved <see cref="Type"/>.</returns>
         public static Type GetType(string strFullyQualifiedName)
         {
             Type type = Type.GetType(strFullyQualifiedName);
             if (type == null)
             {
-                foreach (var asm in CsvConfig.Instance.ScriptAssemblies)
+                var assemblies = CsvConfig.Instance.ScriptAssemblies;
+                if (assemblies == null)
+                {
+                    throw new InvalidOperationException(
+                        $"Chưa cấu hình Script Assemblies trong CsvConfig — không thể resolve type `{strFullyQualifiedName}`. " +
+                        "Hãy chọn assembly ở cửa sổ Tools/Csv-Reader (mục Home)."
+                    );
+                }
+
+                foreach (var asm in assemblies)
                 {
                     type = asm.GetType(strFullyQualifiedName);
                     if (type != null)
@@ -79,13 +91,15 @@ namespace CsvReader
         }
 
         /// <summary>
-        ///
+        /// A CSV header key is valid only when it is all lowercase (the reader converts
+        /// <c>snake_case</c> headers to <c>camelCase</c> field names, so uppercase headers
+        /// are rejected). Comparison is culture-invariant.
         /// </summary>
-        /// <param name="key"></param>
-        /// <returns></returns>
+        /// <param name="key">The raw header cell.</param>
+        /// <returns><c>true</c> if the key is all lowercase.</returns>
         public static bool IsValidKeyFormat(string key)
         {
-            return key.Equals(key.ToLower());
+            return key.Equals(key.ToLowerInvariant());
         }
 
         /// <summary>
@@ -113,16 +127,59 @@ namespace CsvReader
 
         public static string ConvertSnakeCaseToCamelCase(string snakeCase)
         {
+            if (string.IsNullOrEmpty(snakeCase))
+            {
+                return string.Empty;
+            }
             var strings = snakeCase.Split(new[] { "_" }, StringSplitOptions.RemoveEmptyEntries);
+            if (strings.Length == 0)
+            {
+                return string.Empty;
+            }
             var result = strings[0];
             for (int i = 1; i < strings.Length; i++)
             {
                 var currentString = strings[i];
+                if (string.IsNullOrEmpty(currentString)) continue;
                 result += char.ToUpperInvariant(currentString[0]) +
                           currentString.Substring(1, currentString.Length - 1);
             }
 
             return result;
+        }
+
+        /// <summary>
+        /// Convert a camelCase/PascalCase identifier to snake_case, matching the CSV
+        /// header convention (all lowercase, underscore-separated) expected by the reader.
+        /// Inverse of <see cref="ConvertSnakeCaseToCamelCase"/> for the common cases.
+        /// </summary>
+        public static string ConvertCamelCaseToSnakeCase(string camelCase)
+        {
+            if (string.IsNullOrEmpty(camelCase))
+            {
+                return string.Empty;
+            }
+
+            var sb = new StringBuilder(camelCase.Length + 4);
+            for (int i = 0; i < camelCase.Length; i++)
+            {
+                var c = camelCase[i];
+                if (char.IsUpper(c))
+                {
+                    if (i > 0)
+                    {
+                        sb.Append('_');
+                    }
+
+                    sb.Append(char.ToLowerInvariant(c));
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+
+            return sb.ToString();
         }
 
         public static IEnumerable<string> GetAllArrayField(string className)
