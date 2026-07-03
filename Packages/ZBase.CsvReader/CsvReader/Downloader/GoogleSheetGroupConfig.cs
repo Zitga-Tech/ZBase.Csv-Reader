@@ -1,4 +1,4 @@
-﻿#if UNITY_EDITOR && ODIN_INSPECTOR && GOOGLE_SHEET_DOWNLOADER
+#if UNITY_EDITOR && ODIN_INSPECTOR && GOOGLE_SHEET_DOWNLOADER
 
 using Cysharp.Threading.Tasks;
 using Google.Apis.Auth.OAuth2;
@@ -125,149 +125,156 @@ namespace CsvReader
 
         private async UniTask LoadAsync(bool selectedAll)
         {
-            var credential = GoogleCredential.FromJson(CsvConfig.Instance.credentialFile.text)
-                .CreateScoped(DriveService.Scope.DriveReadonly);
-
-            using (var service =
-                   new SheetsService(new BaseClientService.Initializer() { HttpClientInitializer = credential }))
+            try
             {
-                var sheetReq = service.Spreadsheets.Get(this.googleSheetId);
-                sheetReq.Fields = "properties,sheets(properties,data.rowData.values.formattedValue)";
-                var spreadSheet = await sheetReq.ExecuteAsync();
-
-                Debug.Log("Finished download spreadsheet");
-
-                var csvPages = GetCsvPages(spreadSheet);
-
-                foreach (var item in csvPages)
+                if (CsvConfig.Instance.credentialFile == null)
                 {
-                    var sheetConfig = this.sheetsConfig.Find(x => x.csvName == item.Key);
-                    
-                    if (!selectedAll && !sheetConfig.selected)
+                    Debug.LogError("Google Sheet Downloader: Credential File is not assigned in CsvConfig settings!");
+                    return;
+                }
+
+                var credential = GoogleCredential.FromJson(CsvConfig.Instance.credentialFile.text)
+                    .CreateScoped(DriveService.Scope.DriveReadonly);
+
+                using (var service =
+                       new SheetsService(new BaseClientService.Initializer() { HttpClientInitializer = credential }))
+                {
+                    var sheetReq = service.Spreadsheets.Get(this.googleSheetId);
+                    sheetReq.Fields = "properties,sheets(properties,data.rowData.values.formattedValue)";
+                    var spreadSheet = await sheetReq.ExecuteAsync();
+
+                    Debug.Log("Finished download spreadsheet");
+
+                    var csvPages = GetCsvPages(spreadSheet);
+
+                    foreach (var item in csvPages)
                     {
-                        continue;
-                    }
+                        var sheetConfig = this.sheetsConfig.Find(x => x.csvName == item.Key);
 
-                    string csvText = string.Empty;
-
-                    var pages = item.Value;
-
-                    bool isAddedFirstRow = false;
-
-                    foreach (var page in pages)
-                    {
-                        var grid = page.Grid;
-
-                        if (grid.RowData == null)
-                            continue;
-
-                        if (grid.RowData.Count == 0)
-                            continue;
-
-                        var indexCount = 0;
-                        foreach (var row in grid.RowData)
+                        if (!selectedAll && !sheetConfig.selected)
                         {
-                            if (row.Values == null)
+                            continue;
+                        }
+
+                        string csvText = string.Empty;
+
+                        var pages = item.Value;
+
+                        bool isAddedFirstRow = false;
+
+                        foreach (var page in pages)
+                        {
+                            var grid = page.Grid;
+
+                            if (grid.RowData == null)
                                 continue;
 
-                            if (row.Values.Count == 0)
+                            if (grid.RowData.Count == 0)
                                 continue;
 
-                            if (!string.IsNullOrEmpty(row.Values[0].FormattedValue) &&
-                                row.Values[0].FormattedValue.Contains(CsvDownloaderUtils.Comment))
-                                continue;
-
-                            if (row.Values.All(x => string.IsNullOrEmpty(x.FormattedValue)))
-                                continue;
-
-                            if (isAddedFirstRow)
+                            var indexCount = 0;
+                            foreach (var row in grid.RowData)
                             {
-                                if (indexCount == 0)
+                                if (row.Values == null)
+                                    continue;
+
+                                if (row.Values.Count == 0)
+                                    continue;
+
+                                if (!string.IsNullOrEmpty(row.Values[0].FormattedValue) &&
+                                    row.Values[0].FormattedValue.Contains(CsvDownloaderUtils.Comment))
+                                    continue;
+
+                                if (row.Values.All(x => string.IsNullOrEmpty(x.FormattedValue)))
+                                    continue;
+
+                                if (isAddedFirstRow)
                                 {
-                                    indexCount++;
+                                    if (indexCount == 0)
+                                    {
+                                        indexCount++;
+                                        continue;
+                                    }
+                                }
+
+                                isAddedFirstRow = true;
+
+                                for (int i = 0; i < row.Values.Count; i++)
+                                {
+                                    var cell = row.Values[i];
+
+                                    var plusText = CsvDownloaderUtils.EscapeCsvField(cell.FormattedValue);
+
+                                    if (i == 0)
+                                    {
+                                        csvText += plusText;
+                                    }
+                                    else
+                                    {
+                                        csvText += ("," + plusText);
+                                    }
+
+                                    if (i == row.Values.Count - 1)
+                                    {
+                                        csvText += "\r\n";
+                                    }
+                                }
+
+                                indexCount++;
+                            }
+                        }
+
+                        var finalCsv = csvText;
+                        var folderPath = CsvConfig.Instance.csvPath + "/" + subFolder;
+
+                        if (!Directory.Exists(folderPath))
+                        {
+                            Directory.CreateDirectory(folderPath);
+                        }
+
+                        var path = folderPath + "/" + item.Key + ".csv";
+
+                        try
+                        {
+                            if (File.Exists(path))
+                            {
+                                // If the file exists, read its content for comparison
+                                string existingData = await File.ReadAllTextAsync(path);
+
+                                if (existingData != null && existingData.Equals(finalCsv))
+                                {
+                                    // Google Sheet is up to date
                                     continue;
                                 }
+
+                                Debug.Log($"Changed File: + <color=green>{path}</color>");
                             }
                             else
                             {
-                                if (indexCount == 0)
-                                {
-                                }
+                                Debug.Log($"New File: + <color=green>{path}</color>");
                             }
 
-                            isAddedFirstRow = true;
+                            await File.WriteAllTextAsync(path, finalCsv);
 
-                            for (int i = 0; i < row.Values.Count; i++)
-                            {
-                                var cell = row.Values[i];
-
-                                var plusText = string.IsNullOrEmpty(cell.FormattedValue)
-                                    ? string.Empty
-                                    : cell.FormattedValue;
-
-                                if (i == 0)
-                                {
-                                    csvText += plusText;
-                                }
-                                else
-                                {
-                                    csvText += ("," + plusText);
-                                }
-
-                                if (i == row.Values.Count - 1)
-                                {
-                                    csvText += "\r\n";
-                                }
-                            }
-
-                            indexCount++;
+                            AssetDatabase.ImportAsset(path, ImportAssetOptions.ImportRecursive);
+                            var text = AssetDatabase.LoadAssetAtPath(path, typeof(TextAsset));
+                            EditorUtility.SetDirty(text);
                         }
-                    }
-
-                    var finalCsv = csvText;
-                    var folderPath = CsvConfig.Instance.csvPath + "/" + subFolder;
-
-                    if (!Directory.Exists(folderPath))
-                    {
-                        Directory.CreateDirectory(folderPath);
-                    }
-
-                    var path = folderPath + "/" + item.Key + ".csv";
-
-                    try
-                    {
-                        if (File.Exists(path))
+                        catch (Exception e)
                         {
-                            // If the file exists, read its content for comparison
-                            string existingData = await File.ReadAllTextAsync(path);
-
-                            if (existingData != null && existingData.Equals(finalCsv))
-                            {
-                                // Google Sheet is up to date
-                                continue;
-                            }
-
-                            Debug.Log($"Changed File: + <color=green>{path}</color>");
+                            Debug.LogWarning("Error " + e);
                         }
-                        else
-                        {
-                            Debug.Log($"New File: + <color=green>{path}</color>");
-                        }
-
-                        await File.WriteAllTextAsync(path, finalCsv);
-
-                        AssetDatabase.ImportAsset(path, ImportAssetOptions.ImportRecursive);
-                        var text = AssetDatabase.LoadAssetAtPath(path, typeof(TextAsset));
-                        EditorUtility.SetDirty(text);
-                    }
-                    catch (Exception e)
-                    {
-                        Debug.LogWarning("Error " + e);
                     }
                 }
             }
-
-            isDownloading = false;
+            catch (Exception e)
+            {
+                Debug.LogError($"Google Sheet Downloader: Failed to download sheets. {e}");
+            }
+            finally
+            {
+                isDownloading = false;
+            }
         }
         
         private bool MustLength()
@@ -279,6 +286,12 @@ namespace CsvReader
         {
             if (this.googleSheetId.Length != SHEET_ID_LENGTH)
             {
+                return;
+            }
+
+            if (CsvConfig.Instance.credentialFile == null)
+            {
+                Debug.LogError("Google Sheet Downloader: Credential File is not assigned in CsvConfig settings!");
                 return;
             }
             
