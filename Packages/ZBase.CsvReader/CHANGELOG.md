@@ -3,6 +3,36 @@
 All notable changes to this package are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.4.0]
+
+### Added
+- **Native `Dictionary<K,V>` columns** via the new `[CsvKey]` attribute. Mark the row type's key
+  field with `[CsvKey]` and make the target field a `Dictionary<K,V>`; the reader builds the
+  dictionary directly (no convert method needed). Duplicate keys are reported as data errors.
+  Scope is one CSV → one dictionary; the holder must serialize dictionaries (Odin
+  `SerializedScriptableObject`). Merged-folder mode does not support Dictionary fields and fails
+  fast with a clear message.
+- **Validation Report window** (Tools → Csv-Reader → Validation Report) listing every data error
+  from the last import batch, grouped by file, with a shortcut to open the offending CSV. It is
+  focused automatically after an import that produced errors.
+- `Reader.DeserializeToDictionary`, `CsvReaderException` (+ `CsvCellError`), and
+  `CsvValidationReport` are public API for tooling/tests.
+
+### Changed — error model
+- **Per-cell data errors are now collected, not aborted on the first one.** An invalid enum,
+  non-numeric number, bad bool, or duplicate `[CsvKey]` no longer stops at the first offending
+  cell: every bad value in a file is gathered and thrown together as a single
+  `CsvReaderException` naming each `row` / `column` / `value`, so the whole file can be fixed in
+  one pass. As before, **nothing is written** for a file with data errors.
+- Structural problems (empty CSV, missing column, unknown type, unconfigured assemblies) still
+  **fail fast** and halt the import.
+- A file with data errors no longer blocks the rest of the import batch — other CSVs still
+  import, and all errors across the batch land in the Validation Report.
+
+> Migration: code that caught the specific `FormatException`/`KeyNotFoundException` previously
+> thrown for a bad *cell* should catch `CsvReaderException` instead (it exposes `CellErrors`).
+> Structural exceptions are unchanged.
+
 ## [2.3.0]
 
 ### ⚠ Behavior changes (may change generated data — re-import your CSVs and diff)
