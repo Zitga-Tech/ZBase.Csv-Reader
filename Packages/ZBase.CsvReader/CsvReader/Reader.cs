@@ -1,5 +1,6 @@
 #if UNITY_EDITOR
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Globalization;
@@ -15,18 +16,113 @@ namespace CsvReader
         private static char s_csvSeparator;
         private static char s_primitiveArraySeparator;
         private static bool s_isCustomPrimitiveArray;
+
+        // Per-file collector for data (per-cell) errors. Structural problems still fail fast;
+        // bad cell values are gathered here and thrown together at the end of a public entry
+        // point so the whole file can be fixed in one pass. Reset by BeginCollect.
+        private static List<CsvCellError> s_cellErrors;
+
         public static object Deserialize(Type type, string text, string fieldSetValue, bool isArray = true)
+        {
+            BeginCollect(type);
+
+            var rows = ParseCsv(text, s_csvSeparator);
+            var result = isArray
+                ? CreateArray(type, rows, fieldSetValue)
+                : CreateSingle(type, rows, fieldSetValue);
+
+            ThrowIfCellErrors(type);
+            return result;
+        }
+
+        /// <summary>
+        /// Deserialize a CSV directly into a <see cref="Dictionary{TKey,TValue}"/> keyed by the
+        /// <typeparamref name="valueType"/> field marked with <see cref="CsvKeyAttribute"/>.
+        /// Scope is a single CSV → single dictionary (keyed lookup); it does not aggregate
+        /// multiple files. The returned dictionary is exactly <c>Dictionary&lt;keyType, valueType&gt;</c>
+        /// so it can be assigned to the target field directly.
+        /// </summary>
+        public static object DeserializeToDictionary(Type keyType, Type valueType, string text)
+        {
+            BeginCollect(valueType);
+
+            // Structural validation first (fails fast, independent of row data).
+            var keyField = CsvReaderUtils.GetCsvKeyField(valueType);
+            if (keyField.FieldType != keyType)
+            {
+                throw new InvalidOperationException(
+                    $"Dictionary key type mismatch: field `{valueType.Name}.{keyField.Name}` is " +
+                    $"`{keyField.FieldType.Name}` but the Dictionary key is `{keyType.Name}`. " +
+                    "Make the [CsvKey] field the same type as the dictionary key."
+                );
+            }
+
+            var rows = ParseCsv(text, s_csvSeparator);
+            var array = (Array)CreateArray(valueType, rows, null);
+
+            var dictType = typeof(Dictionary<,>).MakeGenericType(keyType, valueType);
+            var dict = (IDictionary)Activator.CreateInstance(dictType);
+
+            for (int i = 0; i < array.Length; i++)
+            {
+                var item = array.GetValue(i);
+                var key = keyField.GetValue(item);
+
+                if (key == null)
+                {
+                    s_cellErrors?.Add(new CsvCellError(-1, keyField.Name, string.Empty, "null [CsvKey] value"));
+                    continue;
+                }
+
+                if (dict.Contains(key))
+                {
+                    s_cellErrors?.Add(new CsvCellError(-1, keyField.Name, key.ToString(),
+                        "duplicate [CsvKey] value — keys must be unique in a Dictionary column"));
+                    continue;
+                }
+
+                dict[key] = item;
+            }
+
+            ThrowIfCellErrors(valueType);
+            return dict;
+        }
+
+        private static void BeginCollect(Type type)
         {
             s_csvSeparator = GetCsvSeparator(type);
             (s_isCustomPrimitiveArray, s_primitiveArraySeparator) = GetCsvPrimitiveArraySeparator(type);
+            s_cellErrors = new List<CsvCellError>();
+        }
 
-            if (isArray)
+        private static void ThrowIfCellErrors(Type type)
+        {
+            if (s_cellErrors != null && s_cellErrors.Count > 0)
             {
-                return CreateArray(type, ParseCsv(text, s_csvSeparator), fieldSetValue);
+                throw new CsvReaderException(type.Name, s_cellErrors);
             }
-            else
+        }
+
+        /// <summary>
+        /// Parse a single data cell, collecting (rather than throwing on) a bad value so the rest
+        /// of the file can still be scanned. On failure it records a <see cref="CsvCellError"/>
+        /// and returns the type default so deserialization can continue; the accumulated errors
+        /// are thrown together by the public entry point.
+        /// </summary>
+        /// <param name="type">Target field/element type.</param>
+        /// <param name="value">Raw cell value.</param>
+        /// <param name="rowIndex">Internal row index (0-based, header included); reported as 1-based file line.</param>
+        /// <param name="column">Column name for the error report.</param>
+        private static object ParseCell(Type type, string value, int rowIndex, string column)
+        {
+            try
             {
-                return CreateSingle(type, ParseCsv(text, s_csvSeparator), fieldSetValue);
+                return GetPrimitiveValue(type, value);
+            }
+            catch (Exception ex)
+            {
+                s_cellErrors?.Add(new CsvCellError(rowIndex + 1, column, value, ex.Message));
+                return GetPrimitiveValue(type, string.Empty);
             }
         }
 
@@ -91,7 +187,7 @@ namespace CsvReader
                 {
                     for (int i = 0; i < arrayValue.Length; i++)
                     {
-                        object rowData = GetPrimitiveValue(type, rows[startRows[i]][idx]);
+                        object rowData = ParseCell(type, rows[startRows[i]][idx], startRows[i], fieldSetValue);
                         arrayValue.SetValue(rowData, i);
                     }
                 }else
@@ -135,7 +231,8 @@ namespace CsvReader
 
                     if (table.TryGetValue(csvColumnName, out var idx))
                     {
-                        SetValuePrimitive(variable, field, idx < cols.Length ? cols[idx] : string.Empty, converter);
+                        SetValuePrimitive(variable, field, idx < cols.Length ? cols[idx] : string.Empty, converter,
+                            index, csvColumnName);
                     }
                     else
                     {
@@ -188,7 +285,7 @@ namespace CsvReader
                             if (isElementPrimitive)
                             {
                                 var value = rows[startRows[i]][objectIndex];
-                                var primitiveValue = GetPrimitiveValue(elementType, value);
+                                var primitiveValue = ParseCell(elementType, value, startRows[i], csvColumnName);
                                 arrayValue.SetValue(primitiveValue, i);
                             }
                             else
@@ -222,7 +319,8 @@ namespace CsvReader
             return variable;
         }
 
-        static void SetValuePrimitive(object variable, FieldInfo field, string value, in ConverterInfo converter)
+        static void SetValuePrimitive(object variable, FieldInfo field, string value, in ConverterInfo converter,
+            int rowIndex, string column)
         {
             var type = converter.GetFieldType(field);
 
@@ -239,16 +337,17 @@ namespace CsvReader
 
                 for (int i = 0; i < element.Length; i++)
                 {
-                    // Route every element through GetPrimitiveValue so string/enum/bool/numeric
-                    // and empty values are handled consistently with scalar fields.
-                    arrayValue.SetValue(GetPrimitiveValue(elementType, element[i]), i);
+                    // Route every element through ParseCell so string/enum/bool/numeric and empty
+                    // values are handled consistently with scalar fields, and bad values are
+                    // collected rather than aborting on the first one.
+                    arrayValue.SetValue(ParseCell(elementType, element[i], rowIndex, column), i);
                 }
 
                 field.SetValue(variable, converter.Convert(arrayValue));
             }
             else
             {
-                var primitiveValue = GetPrimitiveValue(type, value);
+                var primitiveValue = ParseCell(type, value, rowIndex, column);
                 field.SetValue(variable, converter.Convert(primitiveValue));
             }
         }

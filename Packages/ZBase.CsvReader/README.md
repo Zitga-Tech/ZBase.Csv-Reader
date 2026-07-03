@@ -83,7 +83,8 @@ arrays (hierarchical CSV), and primitive arrays packed into one cell.
 
 - **bool** accepts `1`/`0` and `true`/`false` (case-insensitive).
 - **numbers** are parsed with `InvariantCulture` (locale-independent — `1.5` is always 1.5).
-- `Dictionary<K,V>`/`List<T>` are not native; build them in a **convert method** (below).
+- **`Dictionary<K,V>`** is supported natively for a single CSV via `[CsvKey]` (below). For
+  aggregating multiple CSVs, or for other keyed shapes, use a **convert method**.
 
 ## Attributes
 
@@ -91,6 +92,7 @@ arrays (hierarchical CSV), and primitive arrays packed into one cell.
 |---|---|---|
 | `[CsvColumn(ColumnName = "max_amount")]` | field | Map a field to a differently named column |
 | `[CsvColumnIgnore]` | field | Skip this field entirely |
+| `[CsvKey]` | field | Mark the row-type field used as the key of a native `Dictionary<K,V>` column |
 | `[CsvColumnFormat(ColumnFormat = "fc_{0}")]` | field | Prefix/format the columns of a nested type |
 | `[CsvClassCustomSeparator(';')]` | class/struct | Use a non-comma CSV separator |
 | `[CsvClassCustomPrimitiveArray('~')]` | class/struct | Pack primitive arrays into one cell, split by the given char |
@@ -109,10 +111,39 @@ public readonly struct CustomIntConverter : IConvert<int, CustomInt>
 }
 ```
 
-### Convert method (post-processing, e.g. building a Dictionary)
+### Native Dictionary (`[CsvKey]`)
 
-Register a method name in the Csv Info; it runs after the array is populated. A common
-pattern is to aggregate rows into a `Dictionary` and null out the temporary private array.
+For a single CSV that should become a keyed lookup, make the target field a
+`Dictionary<K,V>` and mark the row type's key field with `[CsvKey]`. The reader builds the
+dictionary directly — no convert method needed. Duplicate keys are reported as data errors.
+
+```csharp
+using System.Collections.Generic;
+using Sirenix.OdinInspector;   // SerializedScriptableObject persists the Dictionary
+
+public class StageConfig : SerializedScriptableObject
+{
+    public Dictionary<int, StageInfo> stages;   // <- field to set value
+}
+
+[System.Serializable]
+public class StageInfo
+{
+    [CsvKey] public int id;    // becomes the dictionary key (still read as a normal column)
+    public int hp;
+}
+```
+
+- The `[CsvKey]` field type must equal the dictionary key type; there must be exactly one.
+- The holder must serialize dictionaries — inherit **`SerializedScriptableObject`** (Odin).
+- Scope is **one CSV → one dictionary**. The merged-folder mode does not support Dictionary
+  fields (there is no single key source); use *separate ScriptableObject* or a single file.
+
+### Convert method (post-processing, e.g. aggregating multiple CSVs)
+
+Register a method name in the Csv Info; it runs after the array is populated. Use this to
+aggregate rows/several CSVs into a `Dictionary` and null out the temporary private array —
+the pattern for shapes `[CsvKey]` can't express (e.g. merging many source files).
 
 ## Folder mode
 
@@ -128,12 +159,21 @@ so commas/quotes/newlines round-trip correctly.
 
 > Security: keep the credential file **out of source control and builds**.
 
-## Error handling (fail-fast)
+## Error handling
 
-The reader fails fast with actionable messages when:
+**Structural problems fail fast** with an actionable message (and no asset is written):
 - the CSV is empty,
 - a class field has no matching column (add the column or mark it `[CsvColumnIgnore]`),
-- a value can't be parsed (enum/bool/number) — the message names the value and the type.
+- an unknown class/type or unconfigured Script Assemblies.
+
+**Data (per-cell) problems are collected, not aborted on the first one.** Every bad value in
+a file — invalid enum, non-numeric number, bad bool, duplicate `[CsvKey]` — is gathered and
+reported together as a single `CsvReaderException`, naming each `row` / `column` / `value`, so
+the whole file can be fixed in one pass. Nothing is written for a file that has data errors.
+
+Errors from an import batch are also listed in **Tools → Csv-Reader → Validation Report**,
+grouped by file with a shortcut to open the offending CSV. The window is focused automatically
+after an import that produced errors.
 
 Only lowercase `.csv` files are processed; a `.CSV` file inside `csvPath` logs a rename hint.
 
