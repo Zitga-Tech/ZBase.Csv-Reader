@@ -1,7 +1,7 @@
 {
   "name": "com.zbase.csv-reader",
   "displayName": "ZBase.Csv-Reader",
-  "version": "2.3.1",
+  "version": "2.3.2",
   "type": "tool",
   "unity": "2021.3",
   "license": "MIT",
