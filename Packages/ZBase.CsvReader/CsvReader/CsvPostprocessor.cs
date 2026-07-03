@@ -22,6 +22,15 @@ namespace CsvReader
             bool isDownloaderConfigUpdated = false;
 #endif
 
+            // Start a fresh validation batch only when the import actually contains CSVs, so
+            // an unrelated asset import doesn't wipe a report the user is still reading.
+            bool hasCsvImport = importedAssets.Any(
+                p => Path.GetExtension(p).Equals(".csv", StringComparison.Ordinal));
+            if (hasCsvImport)
+            {
+                CsvValidationReport.BeginBatch();
+            }
+
             foreach (string assetPath in importedAssets)
             {
                 var extension = Path.GetExtension(assetPath);
@@ -82,6 +91,12 @@ namespace CsvReader
                 AssetDatabase.SaveAssets();
             }
 
+            // Surface any collected data errors after the batch completes.
+            if (hasCsvImport)
+            {
+                CsvValidationWindow.ShowIfErrors();
+            }
+
             if (isReaderConfigUpdated)
             {
                 CsvDataController.Instance.SetReaderData();
@@ -136,7 +151,7 @@ namespace CsvReader
 
                     if (csvInfo.csvFile != null)
                     {
-                        SetFileToScriptableObject(gm, csvInfo, csvInfo.csvFile.text);
+                        SetFileToScriptableObject(gm, csvInfo, csvInfo.csvFile.text, assetPath);
                     }
                 }
                 else
@@ -177,7 +192,7 @@ namespace CsvReader
 
                                 var gm = GetScriptableObject(assetFile, collectionType);
 
-                                SetFileToScriptableObject(gm, csvInfo, textAsset.text);
+                                SetFileToScriptableObject(gm, csvInfo, textAsset.text, convertedFilePath);
                             }
                         }
                     }
@@ -194,6 +209,17 @@ namespace CsvReader
                                     ?? throw new ArgumentException(
                                         $"Field to set value not found: Field[{csvInfo.fieldSetValue}], " +
                                         $"Class[{csvInfo.className}], Asset Path[{assetPath}]");
+
+                        // Native Dictionary columns are single-CSV keyed only; this branch merges
+                        // many files into one field, which has no single key source. Fail fast.
+                        if (CsvReaderUtils.TryGetDictionaryTypes(field.FieldType, out _, out _))
+                        {
+                            throw new NotSupportedException(
+                                $"Dictionary column `{csvInfo.fieldSetValue}` on `{csvInfo.className}` cannot be built from " +
+                                "a merged folder (non-separate). Dictionary columns are supported for a single CSV file, or " +
+                                "a folder with 'separate ScriptableObject' enabled (one CSV → one dictionary).");
+                        }
+
                         var dataType = CsvReaderUtils.GetElementTypeFromFieldInfo(field);
                         // ===================
 
@@ -206,9 +232,11 @@ namespace CsvReader
                                 var convertedFilePath = relativeFilePath.Replace("\\", "/");
                                 var textAsset = AssetDatabase.LoadAssetAtPath<TextAsset>(convertedFilePath);
 
-                                if (textAsset)
+                                if (textAsset
+                                    && TryDeserialize(convertedFilePath, dataType, textAsset.text, csvInfo.fieldSetValue,
+                                        isArray: true, out var resultObj)
+                                    && resultObj is Array result)
                                 {
-                                    var result = Reader.Deserialize(dataType, textAsset.text, csvInfo.fieldSetValue) as Array;
                                     foreach (var item in result)
                                         resultList.Add(item);
                                 }
@@ -218,12 +246,7 @@ namespace CsvReader
                             resultList.CopyTo(resultArray, 0);
                             field.SetValue(gm, resultArray);
 
-                            if (csvInfo.IsUsingConvertMethod())
-                            {
-                                var method = gm.GetType().GetMethod(csvInfo.convertMethod);
-                                method?.Invoke(gm, null);
-                                if (field.IsPrivate) field.SetValue(gm, null);
-                            }
+                            RunConvertMethod(gm, csvInfo, field);
                         }
 
                         EditorUtility.SetDirty(gm);
@@ -248,7 +271,7 @@ namespace CsvReader
             return gm;
         }
 
-        static void SetFileToScriptableObject(Object gm, CsvData.CsvInfo csvInfo, string text)
+        static void SetFileToScriptableObject(Object gm, CsvData.CsvInfo csvInfo, string text, string sourcePath)
         {
             var field = gm.GetType().GetField(csvInfo.fieldSetValue,
                             BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
@@ -256,22 +279,93 @@ namespace CsvReader
                             $"Field to set value not found: Field[{csvInfo.fieldSetValue}], " +
                             $"Class[{csvInfo.className}], Type[{gm.GetType().FullName}]");
 
+            // Native Dictionary column: build a keyed lookup from the [CsvKey] field of the row type.
+            if (CsvReaderUtils.TryGetDictionaryTypes(field.FieldType, out var keyType, out var valueType))
+            {
+                if (TryDeserializeDictionary(sourcePath, keyType, valueType, text, out var dictResult))
+                {
+                    field.SetValue(gm, dictResult);
+                    RunConvertMethod(gm, csvInfo, field);
+                    EditorUtility.SetDirty(gm);
+                }
+
+                return;
+            }
+
             var dataType = CsvReaderUtils.GetElementTypeFromFieldInfo(field);
 
             var isArray = field.FieldType.IsArray;
 
-            var result = Reader.Deserialize(dataType, text, csvInfo.fieldSetValue, isArray);
+            if (TryDeserialize(sourcePath, dataType, text, csvInfo.fieldSetValue, isArray, out var result) == false)
+            {
+                return;
+            }
 
             field.SetValue(gm, result);
 
-            if (csvInfo.IsUsingConvertMethod())
-            {
-                var method = gm.GetType().GetMethod(csvInfo.convertMethod);
-                method?.Invoke(gm, null);
-                if (field.IsPrivate) field.SetValue(gm, null);
-            }
+            RunConvertMethod(gm, csvInfo, field);
 
             EditorUtility.SetDirty(gm);
+        }
+
+        static void RunConvertMethod(Object gm, CsvData.CsvInfo csvInfo, FieldInfo field)
+        {
+            if (csvInfo.IsUsingConvertMethod() == false)
+            {
+                return;
+            }
+
+            var method = gm.GetType().GetMethod(csvInfo.convertMethod);
+            method?.Invoke(gm, null);
+            if (field.IsPrivate) field.SetValue(gm, null);
+        }
+
+        /// <summary>
+        /// Deserialize an array/single value, catching aggregated data errors so the import can
+        /// keep going and every file's errors land in the validation report. Structural problems
+        /// still propagate (fail fast). Returns false (and writes nothing) when the file had data errors.
+        /// </summary>
+        static bool TryDeserialize(string sourcePath, Type dataType, string text, string fieldSetValue,
+            bool isArray, out object result)
+        {
+            try
+            {
+                result = Reader.Deserialize(dataType, text, fieldSetValue, isArray);
+                return true;
+            }
+            catch (CsvReaderException ex)
+            {
+                ReportCsvException(sourcePath, ex);
+                result = null;
+                return false;
+            }
+        }
+
+        static bool TryDeserializeDictionary(string sourcePath, Type keyType, Type valueType, string text,
+            out object result)
+        {
+            try
+            {
+                result = Reader.DeserializeToDictionary(keyType, valueType, text);
+                return true;
+            }
+            catch (CsvReaderException ex)
+            {
+                ReportCsvException(sourcePath, ex);
+                result = null;
+                return false;
+            }
+        }
+
+        static void ReportCsvException(string sourcePath, CsvReaderException ex)
+        {
+            if (string.IsNullOrEmpty(ex.FilePath))
+            {
+                ex.FilePath = sourcePath;
+            }
+
+            CsvValidationReport.Report(ex);
+            Debug.LogError(ex.ToConsoleString(), AssetDatabase.LoadMainAssetAtPath(ex.FilePath));
         }
     }
 }

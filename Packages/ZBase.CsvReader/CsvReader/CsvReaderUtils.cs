@@ -119,6 +119,70 @@ namespace CsvReader
         {
             return type == typeof(string) || type.IsEnum || type.IsPrimitive;
         }
+
+        /// <summary>
+        /// If <paramref name="type"/> is a <see cref="Dictionary{TKey,TValue}"/>, outputs its key
+        /// and value types and returns <c>true</c>. Used to drive native dictionary deserialization.
+        /// </summary>
+        public static bool TryGetDictionaryTypes(Type type, out Type keyType, out Type valueType)
+        {
+            keyType = null;
+            valueType = null;
+
+            if (type == null || type.IsGenericType == false)
+            {
+                return false;
+            }
+
+            if (type.GetGenericTypeDefinition() != typeof(Dictionary<,>))
+            {
+                return false;
+            }
+
+            var args = type.GetGenericArguments();
+            keyType = args[0];
+            valueType = args[1];
+            return true;
+        }
+
+        /// <summary>
+        /// Returns the single field on <paramref name="elementType"/> marked with
+        /// <see cref="CsvKeyAttribute"/>. Throws a clear error when none, or more than one, is found —
+        /// a Dictionary column requires exactly one key field.
+        /// </summary>
+        public static FieldInfo GetCsvKeyField(Type elementType)
+        {
+            var fields = elementType.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            FieldInfo keyField = null;
+
+            foreach (var field in fields)
+            {
+                if (field.GetCustomAttribute<CsvKeyAttribute>(true) == null)
+                {
+                    continue;
+                }
+
+                if (keyField != null)
+                {
+                    throw new InvalidOperationException(
+                        $"`{elementType.Name}` has more than one [CsvKey] field (`{keyField.Name}`, `{field.Name}`). " +
+                        "A Dictionary column requires exactly one key field."
+                    );
+                }
+
+                keyField = field;
+            }
+
+            if (keyField == null)
+            {
+                throw new InvalidOperationException(
+                    $"`{elementType.Name}` has no [CsvKey] field. A Dictionary<,> column requires the element type " +
+                    "to mark exactly one field with [CsvKey]."
+                );
+            }
+
+            return keyField;
+        }
     
         public static bool IsNumeric(this Type myType)
         {

@@ -37,6 +37,17 @@ namespace CsvReader
     {
     }
 
+    /// <summary>
+    /// Marks the field of a row/element type that serves as the key when the CSV is
+    /// deserialized into a <see cref="System.Collections.Generic.Dictionary{TKey,TValue}"/>.
+    /// The field is still read as a normal column; it is additionally used as the dictionary key.
+    /// Exactly one field per element type may carry this attribute.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Field)]
+    public class CsvKeyAttribute : Attribute
+    {
+    }
+
     public class CsvColumnFormatAttribute : Attribute
     {
         #region Properties
