@@ -149,7 +149,14 @@ namespace CsvReader
                 List<Assembly> validAssemblyList = new List<Assembly>();
                 foreach (var assemblyName in this.assemblyNames)
                 {
-                    var assembly = assemblies.ToList().Find(x => x.Location.IndexOf(assemblyName, StringComparison.Ordinal) != -1);
+                    // Normalize directory separators so an assemblyNames value serialized on
+                    // Windows (e.g. "\Library\ScriptAssemblies\Assembly-CSharp.dll") still matches
+                    // assembly.Location on macOS/Linux (forward slashes), and vice-versa. Without
+                    // this, the config becomes non-portable across platforms: ScriptAssemblies ends
+                    // up empty and CsvReaderUtils.GetType later throws "Type is null".
+                    var normalizedName = assemblyName.Replace('\\', '/');
+                    var assembly = assemblies.ToList().Find(x =>
+                        x.Location.Replace('\\', '/').IndexOf(normalizedName, StringComparison.Ordinal) != -1);
                     if (assembly == null)
                     {
                         Debug.LogWarningFormat("Not found assembly: {0}", assemblyName);

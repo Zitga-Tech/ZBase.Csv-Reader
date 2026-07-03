@@ -3,6 +3,15 @@
 All notable changes to this package are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.3.1]
+
+### Fixed
+- **Cross-platform assembly matching.** `SetScriptAssembly` now normalizes directory
+  separators before comparing `assemblyNames` against `Assembly.Location`. A config saved on
+  Windows (e.g. `\Library\ScriptAssemblies\Assembly-CSharp.dll`) previously failed to match on
+  macOS/Linux, logging `Not found assembly: ...`, leaving `ScriptAssemblies` empty and causing
+  `CsvReaderUtils.GetType` to throw `Type is null` when importing a registered CSV.
+
 ## [2.3.0]
 
 ### ⚠ Behavior changes (may change generated data — re-import your CSVs and diff)
