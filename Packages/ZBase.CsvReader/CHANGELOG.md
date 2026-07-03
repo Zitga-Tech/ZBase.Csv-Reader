@@ -3,6 +3,15 @@
 All notable changes to this package are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.3.2]
+
+### Changed
+- **Unregistered CSVs under `csvPath` are now skipped instead of throwing.** A `csvPath`
+  commonly contains many unrelated CSVs where only a few are converted to ScriptableObjects.
+  `CsvPostprocessor.ProcessCsv` previously threw `Can't find csv config: Asset Path[...]` for
+  every `.csv` under `csvPath` that no reader config referenced, so editing any unrelated CSV
+  raised an error. It now treats an unregistered file as a no-op (returns without processing).
+
 ## [2.3.1]
 
 ### Fixed

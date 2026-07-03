@@ -111,9 +111,14 @@ namespace CsvReader
                 return false;
             }
 
-            var classInformation = CsvDataController.Instance.GetClassInfo(assetPath) ??
-                                   throw new ArgumentNullException(
-                                       $"Can't find csv config: Asset Path[{assetPath}]");
+            var classInformation = CsvDataController.Instance.GetClassInfo(assetPath);
+            if (classInformation == null)
+            {
+                // This .csv lives under csvPath but is not registered with any reader config.
+                // A csvPath commonly holds many unrelated CSVs (only a few are converted), so an
+                // unregistered file is a normal no-op, not an error. Skip it silently.
+                return false;
+            }
 
             foreach (var csvInfo in classInformation.csvInformations)
             {
