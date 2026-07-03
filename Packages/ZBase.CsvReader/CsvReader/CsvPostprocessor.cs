@@ -17,48 +17,69 @@ namespace CsvReader
             string[] movedFromAssetPaths)
         {
             bool isReaderConfigUpdated = false;
+            bool anyCsvProcessed = false;
 #if GOOGLE_SHEET_DOWNLOADER
             bool isDownloaderConfigUpdated = false;
 #endif
 
             foreach (string assetPath in importedAssets)
             {
-                if (Path.GetExtension(assetPath).Equals(".csv"))
-                {
-                    ProcessCsv(assetPath);
-                }
-                else
-                {
-                    if (Path.GetExtension(assetPath) != ".asset")
-                    {
-                        continue;
-                    }
+                var extension = Path.GetExtension(assetPath);
 
-                    if (isReaderConfigUpdated == false &&
-                        assetPath.IndexOf(CsvConfig.Instance.readerConfigPath, StringComparison.Ordinal) != -1)
-                    {
-                        isReaderConfigUpdated = true;
-                        continue;
-                    }
+                if (extension.Equals(".csv", StringComparison.Ordinal))
+                {
+                    anyCsvProcessed |= ProcessCsv(assetPath);
+                    continue;
+                }
+
+                // Only lowercase `.csv` is processed. Warn (instead of silently skipping)
+                // when a case-variant like `.CSV` lands inside the configured csv folder.
+                if (extension.Equals(".csv", StringComparison.OrdinalIgnoreCase)
+                    && string.IsNullOrEmpty(CsvConfig.Instance.csvPath) == false
+                    && assetPath.IndexOf(CsvConfig.Instance.csvPath, StringComparison.Ordinal) != -1)
+                {
+                    Debug.LogError(
+                        $"CsvReader chỉ xử lý file có phần mở rộng `.csv` (chữ thường). " +
+                        $"File `{assetPath}` có phần mở rộng `{extension}` nên bị bỏ qua — hãy đổi tên thành `.csv`.");
+                    continue;
+                }
+
+                if (extension != ".asset")
+                {
+                    continue;
+                }
+
+                if (isReaderConfigUpdated == false &&
+                    assetPath.IndexOf(CsvConfig.Instance.readerConfigPath, StringComparison.Ordinal) != -1)
+                {
+                    isReaderConfigUpdated = true;
+                    continue;
+                }
 
 #if GOOGLE_SHEET_DOWNLOADER
-                    if (isDownloaderConfigUpdated == false && assetPath.IndexOf(CsvConfig.Instance.downloaderConfigPath,
-                            StringComparison.Ordinal) != -1)
-                    {
-                        isDownloaderConfigUpdated = true;
-                        continue;
-                    }
+                if (isDownloaderConfigUpdated == false && assetPath.IndexOf(CsvConfig.Instance.downloaderConfigPath,
+                        StringComparison.Ordinal) != -1)
+                {
+                    isDownloaderConfigUpdated = true;
+                    continue;
+                }
 #endif
 
-                    if (isReaderConfigUpdated
+                if (isReaderConfigUpdated
 #if GOOGLE_SHEET_DOWNLOADER
-                        && isDownloaderConfigUpdated
+                    && isDownloaderConfigUpdated
 #endif
-                       )
-                    {
-                        break;
-                    }
+                   )
+                {
+                    break;
                 }
+            }
+
+            // Persist everything dirtied during CSV processing in a single flush
+            // instead of calling SaveAssets once per file/asset.
+            if (anyCsvProcessed)
+            {
+                AssetDatabase.SaveAssets();
             }
 
             if (isReaderConfigUpdated)
@@ -78,7 +99,7 @@ namespace CsvReader
 #endif
         }
 
-        static void ProcessCsv(string assetPath)
+        static bool ProcessCsv(string assetPath)
         {
             if (CsvConfig.Instance.csvPath.Equals(string.Empty))
             {
@@ -87,7 +108,7 @@ namespace CsvReader
 
             if (assetPath.IndexOf(CsvConfig.Instance.csvPath, StringComparison.Ordinal) == -1)
             {
-                return;
+                return false;
             }
 
             var classInformation = CsvDataController.Instance.GetClassInfo(assetPath) ??
@@ -128,7 +149,16 @@ namespace CsvReader
                     {
                         foreach (var file in files)
                         {
-                            var distinctPart = file.Name.Replace(csvInfo.fileStartWith, "");
+                            var distinctPart = file.Name;
+                            if (string.IsNullOrEmpty(csvInfo.fileStartWith) == false && distinctPart.StartsWith(csvInfo.fileStartWith))
+                            {
+                                distinctPart = distinctPart.Substring(csvInfo.fileStartWith.Length);
+                            }
+                            else if (string.IsNullOrEmpty(csvInfo.fileStartWith) == false)
+                            {
+                                continue;
+                            }
+
                             if (!assetPath.EndsWith(distinctPart))
                             {
                                 continue;
@@ -160,13 +190,15 @@ namespace CsvReader
                         var gm = GetScriptableObject(assetFile, collectionType);
 
                         var field = gm.GetType().GetField(csvInfo.fieldSetValue,
-                            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                                        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                                    ?? throw new ArgumentException(
+                                        $"Field to set value not found: Field[{csvInfo.fieldSetValue}], " +
+                                        $"Class[{csvInfo.className}], Asset Path[{assetPath}]");
                         var dataType = CsvReaderUtils.GetElementTypeFromFieldInfo(field);
                         // ===================
 
                         Type genericListType = typeof(List<>).MakeGenericType(dataType);
                         var resultList = (IList)Activator.CreateInstance(genericListType);
-                        if (field != null)
                         {
                             foreach (var file in files)
                             {
@@ -195,12 +227,13 @@ namespace CsvReader
                         }
 
                         EditorUtility.SetDirty(gm);
-                        AssetDatabase.SaveAssets();
                     }
                 }
             }
 
             Debug.Log("Reimport Asset: " + assetPath);
+
+            return true;
         }
 
         static Object GetScriptableObject(string assetFile, Type collectionType)
@@ -218,7 +251,10 @@ namespace CsvReader
         static void SetFileToScriptableObject(Object gm, CsvData.CsvInfo csvInfo, string text)
         {
             var field = gm.GetType().GetField(csvInfo.fieldSetValue,
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                        ?? throw new ArgumentException(
+                            $"Field to set value not found: Field[{csvInfo.fieldSetValue}], " +
+                            $"Class[{csvInfo.className}], Type[{gm.GetType().FullName}]");
 
             var dataType = CsvReaderUtils.GetElementTypeFromFieldInfo(field);
 
@@ -226,20 +262,16 @@ namespace CsvReader
 
             var result = Reader.Deserialize(dataType, text, csvInfo.fieldSetValue, isArray);
 
-            if (field != null)
-            {
-                field.SetValue(gm, result);
+            field.SetValue(gm, result);
 
-                if (csvInfo.IsUsingConvertMethod())
-                {
-                    var method = gm.GetType().GetMethod(csvInfo.convertMethod);
-                    method?.Invoke(gm, null);
-                    if (field.IsPrivate) field.SetValue(gm, null);
-                }
+            if (csvInfo.IsUsingConvertMethod())
+            {
+                var method = gm.GetType().GetMethod(csvInfo.convertMethod);
+                method?.Invoke(gm, null);
+                if (field.IsPrivate) field.SetValue(gm, null);
             }
 
             EditorUtility.SetDirty(gm);
-            AssetDatabase.SaveAssets();
         }
     }
 }
